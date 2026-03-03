@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write as _};
-use std::{env, fs, path::Path};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::{env, fs, path::PathBuf, thread, time::Duration};
 
-const SYSTEM: &str = r#"You are a coding agent with 4 tools. Use XML tags to call them:
-
-<read>src/main.rs</read>
-<write path="test.txt">hello world</write>
-<ls>.</ls>
-<grep dir=".">fn main</grep>
-
-Rules: Use ONE tool per message. After seeing the result, decide next step. When the task is complete, reply normally without any XML tags."#;
+const SYSTEM: &str = r#"You are a coding agent. Always use tools to do work. Tools (XML tags, one per message):
+<read>file</read>
+<write path="file">content</write>
+<ls>dir</ls>
+<grep>pattern</grep>
+Never output file contents directly — use <write> to create/edit files. When done, reply without tags."#;
 
 const MAX_TURNS: usize = 20;
 const MAX_RESULT_CHARS: usize = 3000;
@@ -25,16 +25,10 @@ enum Tool {
     Read(String),
     Write { path: String, content: String },
     Ls(String),
-    Grep { dir: String, pattern: String },
+    Grep(String),
 }
 
 // --- Tool parsing ---
-
-fn extract_between(text: &str, open: &str, close: &str) -> Option<String> {
-    let start = text.find(open)? + open.len();
-    let end = text[start..].find(close)? + start;
-    Some(text[start..end].to_string())
-}
 
 fn extract_attr(tag: &str, attr: &str) -> Option<String> {
     let needle = format!("{}=\"", attr);
@@ -43,36 +37,50 @@ fn extract_attr(tag: &str, attr: &str) -> Option<String> {
     Some(tag[start..end].to_string())
 }
 
+fn parse_tag(text: &str, name: &str) -> Option<(Option<String>, String)> {
+    let open = format!("<{}", name);
+    let close = format!("</{}>", name);
+    let tag_start = text.find(&open)?;
+    let tag_close = text[tag_start..].find('>')? + tag_start;
+    let tag = &text[tag_start..=tag_close];
+    let attr = extract_attr(tag, "path")
+        .or_else(|| extract_attr(tag, "file"))
+        .or_else(|| extract_attr(tag, "dir"));
+    let content = match text.find(&close) {
+        Some(end) => text[tag_close + 1..end].to_string(),
+        None => String::new(),
+    };
+    if attr.is_none() && content.trim().is_empty() {
+        return None;
+    }
+    Some((attr, content))
+}
+
 fn parse_tool(text: &str) -> Option<Tool> {
-    if text.contains("<read>") {
-        return extract_between(text, "<read>", "</read>").map(|p| Tool::Read(p.trim().into()));
+    if text.contains("<read") {
+        let (attr, content) = parse_tag(text, "read")?;
+        let path = attr.unwrap_or_else(|| content.trim().into());
+        return Some(Tool::Read(path));
     }
 
     if text.contains("<write") {
-        let tag_start = text.find("<write")?;
-        let tag_close = text[tag_start..].find('>')? + tag_start;
-        let tag = &text[tag_start..=tag_close];
-        let path = extract_attr(tag, "path")?;
-        let content_end = text.find("</write>")?;
-        let content = text[tag_close + 1..content_end].to_string();
+        let (attr, content) = parse_tag(text, "write")?;
+        let path = attr?;
         return Some(Tool::Write { path, content });
     }
 
-    if text.contains("<ls>") {
-        return extract_between(text, "<ls>", "</ls>").map(|d| Tool::Ls(d.trim().into()));
-    }
-    if text.contains("<ls/>") || text.contains("<ls />") {
-        return Some(Tool::Ls(".".into()));
+    if text.contains("<ls") {
+        if text.contains("<ls/>") || text.contains("<ls />") {
+            return Some(Tool::Ls(".".into()));
+        }
+        let (attr, content) = parse_tag(text, "ls")?;
+        let dir = attr.unwrap_or_else(|| content.trim().into());
+        return Some(Tool::Ls(if dir.is_empty() { ".".into() } else { dir }));
     }
 
     if text.contains("<grep") {
-        let tag_start = text.find("<grep")?;
-        let tag_close = text[tag_start..].find('>')? + tag_start;
-        let tag = &text[tag_start..=tag_close];
-        let dir = extract_attr(tag, "dir").unwrap_or_else(|| ".".into());
-        let content_end = text.find("</grep>")?;
-        let pattern = text[tag_close + 1..content_end].trim().to_string();
-        return Some(Tool::Grep { dir, pattern });
+        let (_, content) = parse_tag(text, "grep")?;
+        return Some(Tool::Grep(content.trim().into()));
     }
 
     None
@@ -80,21 +88,36 @@ fn parse_tool(text: &str) -> Option<Tool> {
 
 // --- Tool execution ---
 
+fn safe_path(path: &str) -> Result<PathBuf, String> {
+    let cwd = env::current_dir().map_err(|e| format!("Error: {}", e))?;
+    let resolved = cwd.join(path).canonicalize().unwrap_or_else(|_| cwd.join(path));
+    if !resolved.starts_with(&cwd) {
+        return Err(format!("Error: path '{}' is outside working directory", path));
+    }
+    Ok(resolved)
+}
+
 fn exec_tool(tool: &Tool) -> String {
     match tool {
-        Tool::Read(path) => match fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(e) => format!("Error: {}", e),
-        },
-        Tool::Write { path, content } => {
-            if let Some(parent) = Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
-                }
-            }
-            match fs::write(path, content) {
-                Ok(_) => format!("OK: wrote {} bytes to {}", content.len(), path),
+        Tool::Read(path) => match safe_path(path) {
+            Err(e) => e,
+            Ok(p) => match fs::read_to_string(p) {
+                Ok(c) => c,
                 Err(e) => format!("Error: {}", e),
+            },
+        },
+        Tool::Write { path, content } => match safe_path(path) {
+            Err(e) => e,
+            Ok(p) => {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                match fs::write(&p, content) {
+                    Ok(_) => format!("OK: wrote {} bytes to {}", content.len(), path),
+                    Err(e) => format!("Error: {}", e),
+                }
             }
         }
         Tool::Ls(dir) => {
@@ -115,9 +138,9 @@ fn exec_tool(tool: &Tool) -> String {
             }
             out
         }
-        Tool::Grep { dir, pattern } => {
+        Tool::Grep(pattern) => {
             let mut out = String::new();
-            grep_recursive(dir, pattern, &mut out);
+            grep_recursive(".", pattern, &mut out);
             if out.is_empty() {
                 "No matches found.".into()
             } else {
@@ -236,7 +259,26 @@ fn run_task(task: &str, model: &str, url: &str) {
     for turn in 0..MAX_TURNS {
         trim_context(&mut messages);
 
-        let response = match call_ollama(url, model, &messages) {
+        let spinning = Arc::new(AtomicBool::new(true));
+        let flag = spinning.clone();
+        let spinner = thread::spawn(move || {
+            let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let mut i = 0;
+            while flag.load(Ordering::Relaxed) {
+                eprint!("\r{} thinking...", frames[i % frames.len()]);
+                io::stderr().flush().unwrap();
+                i += 1;
+                thread::sleep(Duration::from_millis(80));
+            }
+            eprint!("\r                \r");
+            io::stderr().flush().unwrap();
+        });
+
+        let result = call_ollama(url, model, &messages);
+        spinning.store(false, Ordering::Relaxed);
+        let _ = spinner.join();
+
+        let response = match result {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[agent] error: {}", e);
@@ -250,7 +292,7 @@ fn run_task(task: &str, model: &str, url: &str) {
                     Tool::Read(p) => format!("read {}", p),
                     Tool::Write { path, .. } => format!("write {}", path),
                     Tool::Ls(d) => format!("ls {}", d),
-                    Tool::Grep { dir, pattern } => format!("grep '{}' in {}", pattern, dir),
+                    Tool::Grep(p) => format!("grep '{}'", p),
                 };
                 eprintln!("[turn {}/{}] tool: {}", turn + 1, MAX_TURNS, tool_name);
 
@@ -313,7 +355,14 @@ fn main() {
         }
     }
 
+    // Set up workspace directory
+    let workspace = PathBuf::from("workspace");
+    if !workspace.exists() {
+        fs::create_dir(&workspace).expect("Failed to create workspace/");
+    }
+    env::set_current_dir(&workspace).expect("Failed to chdir to workspace/");
     eprintln!("[agent] model={} url={}", model, url);
+    eprintln!("[agent] workspace: {}", env::current_dir().unwrap().display());
 
     let task = task_parts.join(" ");
     if !task.is_empty() {
