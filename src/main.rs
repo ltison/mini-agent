@@ -1,125 +1,152 @@
-use clap::{Parser, Subcommand};
-use glob::glob;
-use std::fs;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::{env, fs, path::Path};
 
-const SYSTEM_PROMPT: &str = r#"You are a minimal coding agent. Available tools:
-- read: Read file contents
-- write: Write content to file (creates or overwrites)
-- ls: List files in directory with optional mask
-- grep: Search for pattern in files
+const SYSTEM: &str = r#"You are a coding agent with 4 tools. Use XML tags to call them:
 
-Tasks:
-1. Analyze user request
-2. Use tools to accomplish the task
-3. Report results"#;
+<read>src/main.rs</read>
+<write path="test.txt">hello world</write>
+<ls>.</ls>
+<grep dir=".">fn main</grep>
 
-#[derive(Parser)]
-#[command(name = "mini-agent")]
-#[command(about = "Minimal coding agent", long_about = None)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
+Rules: Use ONE tool per message. After seeing the result, decide next step. When the task is complete, reply normally without any XML tags."#;
 
-    /// System prompt (optional, has default)
-    #[arg(long, default_value = SYSTEM_PROMPT)]
-    system_prompt: String,
+const MAX_TURNS: usize = 20;
+const MAX_RESULT_CHARS: usize = 3000;
+const MAX_CONTEXT_CHARS: usize = 24000; // ~6000 tokens, leaves room in 8k context
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Message {
+    role: String,
+    content: String,
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    /// Read a file
-    Read {
-        /// File path to read
-        path: String,
-    },
-    /// Write content to a file
-    Write {
-        /// File path to write
-        path: String,
-        /// Content to write
-        content: String,
-    },
-    /// Search for pattern in files
-    Grep {
-        /// Pattern to search
-        pattern: String,
-        /// Directory to search in (default: current dir)
-        #[arg(default_value = ".")]
-        path: String,
-    },
-    /// List files in directory
-    Ls {
-        /// Directory to list (default: current dir)
-        #[arg(default_value = ".")]
-        path: String,
-        /// File mask (e.g., "*.rs", "*.txt")
-        #[arg(default_value = "*")]
-        mask: String,
-    },
+enum Tool {
+    Read(String),
+    Write { path: String, content: String },
+    Ls(String),
+    Grep { dir: String, pattern: String },
 }
 
-fn main() {
-    let cli = Cli::parse();
+// --- Tool parsing ---
 
-    println!("=== Mini Coding Agent ===");
-    println!("System: {}\n", cli.system_prompt);
+fn extract_between(text: &str, open: &str, close: &str) -> Option<String> {
+    let start = text.find(open)? + open.len();
+    let end = text[start..].find(close)? + start;
+    Some(text[start..end].to_string())
+}
 
-    match cli.command {
-        Commands::Read { path } => {
-            match fs::read_to_string(&path) {
-                Ok(content) => {
-                    println!("=== File: {} ===", path);
-                    println!("{}", content);
-                }
-                Err(e) => eprintln!("Error reading file '{}': {}", path, e),
-            }
-        }
-        Commands::Write { path, content } => {
-            // Create parent directories if needed
-            if let Some(parent) = Path::new(&path).parent() {
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{}=\"", attr);
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_string())
+}
+
+fn parse_tool(text: &str) -> Option<Tool> {
+    if text.contains("<read>") {
+        return extract_between(text, "<read>", "</read>").map(|p| Tool::Read(p.trim().into()));
+    }
+
+    if text.contains("<write") {
+        let tag_start = text.find("<write")?;
+        let tag_close = text[tag_start..].find('>')? + tag_start;
+        let tag = &text[tag_start..=tag_close];
+        let path = extract_attr(tag, "path")?;
+        let content_end = text.find("</write>")?;
+        let content = text[tag_close + 1..content_end].to_string();
+        return Some(Tool::Write { path, content });
+    }
+
+    if text.contains("<ls>") {
+        return extract_between(text, "<ls>", "</ls>").map(|d| Tool::Ls(d.trim().into()));
+    }
+    if text.contains("<ls/>") || text.contains("<ls />") {
+        return Some(Tool::Ls(".".into()));
+    }
+
+    if text.contains("<grep") {
+        let tag_start = text.find("<grep")?;
+        let tag_close = text[tag_start..].find('>')? + tag_start;
+        let tag = &text[tag_start..=tag_close];
+        let dir = extract_attr(tag, "dir").unwrap_or_else(|| ".".into());
+        let content_end = text.find("</grep>")?;
+        let pattern = text[tag_close + 1..content_end].trim().to_string();
+        return Some(Tool::Grep { dir, pattern });
+    }
+
+    None
+}
+
+// --- Tool execution ---
+
+fn exec_tool(tool: &Tool) -> String {
+    match tool {
+        Tool::Read(path) => match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) => format!("Error: {}", e),
+        },
+        Tool::Write { path, content } => {
+            if let Some(parent) = Path::new(path).parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            match fs::write(&path, &content) {
-                Ok(_) => println!("Successfully wrote to '{}'", path),
-                Err(e) => eprintln!("Error writing to '{}': {}", path, e),
+            match fs::write(path, content) {
+                Ok(_) => format!("OK: wrote {} bytes to {}", content.len(), path),
+                Err(e) => format!("Error: {}", e),
             }
         }
-        Commands::Grep { pattern, path } => {
-            println!("Searching for '{}' in '{}'\n", pattern, path);
-            grep_recursive(&path, &pattern);
-        }
-        Commands::Ls { path, mask } => {
-            println!("=== Files in '{}' matching '{}' ===\n", path, mask);
-            list_files(&path, &mask);
-        }
-    }
-}
-
-fn grep_recursive(dir: &str, pattern: &str) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                // Skip hidden directories and target/debug
-                if let Some(name) = path.file_name() {
-                    let name_str = name.to_string_lossy();
-                    if !name_str.starts_with('.') && name_str != "target" {
-                        grep_recursive(&path.to_string_lossy(), pattern);
-                    }
-                }
-            } else if let Some(ext) = path.extension() {
-                // Search in text files
-                let ext_str = ext.to_string_lossy().to_lowercase();
-                if ["rs", "toml", "json", "md", "txt", "js", "ts", "py"].contains(&ext_str.as_str()) {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        for (i, line) in content.lines().enumerate() {
-                            if line.contains(pattern) {
-                                println!("{}:{}: {}", path.display(), i + 1, line);
-                            }
+        Tool::Ls(dir) => {
+            let mut out = String::new();
+            match fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let name = p.file_name().unwrap_or_default().to_string_lossy();
+                        if name.starts_with('.') {
+                            continue;
                         }
+                        let kind = if p.is_dir() { "d" } else { "f" };
+                        out.push_str(&format!("{} {}\n", kind, name));
+                    }
+                }
+                Err(e) => out = format!("Error: {}", e),
+            }
+            out
+        }
+        Tool::Grep { dir, pattern } => {
+            let mut out = String::new();
+            grep_recursive(dir, pattern, &mut out);
+            if out.is_empty() {
+                "No matches found.".into()
+            } else {
+                out
+            }
+        }
+    }
+}
+
+fn grep_recursive(dir: &str, pattern: &str, out: &mut String) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name() {
+            let n = name.to_string_lossy();
+            if n.starts_with('.') || n == "target" {
+                continue;
+            }
+        }
+        if path.is_dir() {
+            grep_recursive(&path.to_string_lossy(), pattern, out);
+        } else if let Ok(content) = fs::read_to_string(&path) {
+            for (i, line) in content.lines().enumerate() {
+                if line.contains(pattern) {
+                    out.push_str(&format!("{}:{}: {}\n", path.display(), i + 1, line));
+                    if out.len() > MAX_RESULT_CHARS {
+                        return;
                     }
                 }
             }
@@ -127,36 +154,155 @@ fn grep_recursive(dir: &str, pattern: &str) {
     }
 }
 
-fn list_files(dir: &str, mask: &str) {
-    let pattern = if mask.contains('/') || mask.contains('\\') {
-        mask.to_string()
-    } else if mask == "*" {
-        format!("{}/*", dir)
+// --- Ollama API ---
+
+fn call_ollama(url: &str, model: &str, messages: &[Message]) -> Result<String, String> {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+    });
+
+    let resp = ureq::post(&format!("{}/api/chat", url))
+        .send_json(&body)
+        .map_err(|e| format!("Ollama error: {}", e))?;
+
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("JSON parse error: {}", e))?;
+
+    json["message"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("Unexpected response: {}", json))
+}
+
+// --- Context management ---
+
+fn total_chars(messages: &[Message]) -> usize {
+    messages.iter().map(|m| m.content.len()).sum()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
     } else {
-        format!("{}/**/{}*", dir, mask.replace("*", ""))
-    };
-    
-    // Try glob pattern first
-    let mut found = false;
-    if let Ok(paths) = glob(&pattern) {
-        for path in paths.flatten() {
-            if let Some(name) = path.file_name() {
-                let file_type = if path.is_dir() { "[DIR]" } else { "[FILE]" };
-                println!("{} {}", file_type, name.to_string_lossy());
-                found = true;
+        format!("{}...\n[truncated, {} chars total]", &s[..max], s.len())
+    }
+}
+
+fn trim_context(messages: &mut Vec<Message>) {
+    // Keep: [0]=system, [1]=original task, then newest turns
+    while messages.len() > 4 && total_chars(messages) > MAX_CONTEXT_CHARS {
+        // Remove oldest assistant+user pair (indices 2,3)
+        messages.remove(2);
+        if messages.len() > 2 {
+            messages.remove(2);
+        }
+    }
+}
+
+// --- Main ---
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
+        eprintln!("Usage: mini-agent [--model MODEL] [--url URL] \"task description\"");
+        eprintln!("\nEnvironment:");
+        eprintln!("  OLLAMA_MODEL  Model name (default: qwen2.5-coder:1.5b)");
+        eprintln!("  OLLAMA_URL    Ollama URL (default: http://localhost:11434)");
+        eprintln!("\nExample:");
+        eprintln!("  mini-agent \"read main.rs and add error handling\"");
+        eprintln!("  OLLAMA_MODEL=deepseek-coder:1.3b mini-agent \"fix the bug\"");
+        std::process::exit(0);
+    }
+
+    // Parse args: optional --model MODEL --url URL, rest is task
+    let mut model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into());
+    let mut url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
+    let mut task_parts = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" if i + 1 < args.len() => {
+                model = args[i + 1].clone();
+                i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                url = args[i + 1].clone();
+                i += 2;
+            }
+            _ => {
+                task_parts.push(args[i].clone());
+                i += 1;
             }
         }
     }
-    
-    // Fallback: simple directory listing
-    if !found {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let file_type = if path.is_dir() { "[DIR]" } else { "[FILE]" };
-                println!("{} {}", file_type, name);
+    let task = task_parts.join(" ");
+
+    if task.is_empty() {
+        eprintln!("Error: no task provided");
+        std::process::exit(1);
+    }
+
+    eprintln!("[agent] model={} url={}", model, url);
+    eprintln!("[agent] task: {}\n", task);
+
+    let mut messages = vec![
+        Message {
+            role: "system".into(),
+            content: SYSTEM.into(),
+        },
+        Message {
+            role: "user".into(),
+            content: task,
+        },
+    ];
+
+    for turn in 0..MAX_TURNS {
+        trim_context(&mut messages);
+
+        let response = match call_ollama(&url, &model, &messages) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[agent] error: {}", e);
+                break;
             }
+        };
+
+        match parse_tool(&response) {
+            Some(tool) => {
+                let tool_name = match &tool {
+                    Tool::Read(p) => format!("read {}", p),
+                    Tool::Write { path, .. } => format!("write {}", path),
+                    Tool::Ls(d) => format!("ls {}", d),
+                    Tool::Grep { dir, pattern } => format!("grep '{}' in {}", pattern, dir),
+                };
+                eprintln!("[turn {}/{}] tool: {}", turn + 1, MAX_TURNS, tool_name);
+
+                let result = exec_tool(&tool);
+                let result = truncate(&result, MAX_RESULT_CHARS);
+
+                messages.push(Message {
+                    role: "assistant".into(),
+                    content: response,
+                });
+                messages.push(Message {
+                    role: "user".into(),
+                    content: format!("[tool result]\n{}", result),
+                });
+            }
+            None => {
+                // No tool call — this is the final answer
+                eprintln!("[turn {}/{}] done\n", turn + 1, MAX_TURNS);
+                println!("{}", response);
+                break;
+            }
+        }
+
+        if turn == MAX_TURNS - 1 {
+            eprintln!("[agent] max turns reached");
         }
     }
 }

@@ -1,29 +1,55 @@
 # Mini Coding Agent
 
-Minimálny coding agent v Rust-e s 4 nástrojmi: read, write, ls, grep.
+Minimálny coding agent v Rust-e pre malé LLM modely (do 8k tokenov).
+
+Pripojí sa na Ollama, pošle úlohu, a agent samostatne používa nástroje (read, write, ls, grep) kým úlohu nesplní.
+
+## Inštalácia
+
+```bash
+cargo build --release
+```
 
 ## Použitie
 
 ```bash
-# Čítanie súboru
-cargo run -- read src/main.rs
+# Základné použitie
+mini-agent "prečítaj main.rs a pridaj komentáre"
 
-# Zápis do súboru
-cargo run -- write test.txt "Hello World"
+# Iný model
+mini-agent --model deepseek-coder:1.3b "oprav bug v parser.rs"
 
-# Hľadanie v súboroch
-cargo run -- grep "fn main"
+# Alebo cez env premenné
+OLLAMA_MODEL=qwen2.5:0.5b mini-agent "vytvor hello world v pythone"
 
-# Listovanie súborov
-cargo run -- ls
-cargo run -- ls src
-cargo run -- ls "*.rs"
-cargo run -- ls src "*.rs"
+# Iný Ollama server
+OLLAMA_URL=http://192.168.1.10:11434 mini-agent "task"
 ```
+
+## Ako to funguje
+
+1. Agent dostane úlohu od používateľa
+2. Pošle ju na LLM s minimálnym system promptom (~70 tokenov)
+3. LLM odpovie buď tool callom (`<read>file</read>`) alebo finálnou odpoveďou
+4. Ak tool call: agent vykoná nástroj, pošle výsledok späť LLM
+5. Opakuje sa kým LLM neodpovie bez tool callu (max 20 kôl)
 
 ## Nástroje
 
-- **read** - čítanie obsahu súboru
-- **write** - zápis do súboru (vytvorí alebo prepíše)
-- **ls** - listovanie súborov v priečinku s maskou (podporuje `*.rs`, `*.txt`, atď.)
-- **grep** - vyhľadávanie vzoru v súboroch (rekurzívne)
+| Nástroj | Syntax | Popis |
+|---------|--------|-------|
+| read | `<read>path</read>` | Čítanie súboru |
+| write | `<write path="p">obsah</write>` | Zápis do súboru |
+| ls | `<ls>dir</ls>` | Listovanie súborov |
+| grep | `<grep dir="d">vzor</grep>` | Hľadanie v súboroch |
+
+## Správa kontextu
+
+- System prompt: ~70 tokenov
+- Tool výsledky: max 3000 znakov (orezané)
+- Konverzácia: max ~6000 tokenov, staršie kroky sa automaticky zahadzujú
+- Výsledok: zmestí sa do 8k kontextového okna
+
+## Predvolený model
+
+`qwen3.5:4b` — kompaktný, rýchly, dobrý na coding tasks.
