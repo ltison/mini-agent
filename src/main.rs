@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write as _};
 use std::{env, fs, path::Path};
 
 const SYSTEM: &str = r#"You are a coding agent with 4 tools. Use XML tags to call them:
@@ -202,53 +203,9 @@ fn trim_context(messages: &mut Vec<Message>) {
     }
 }
 
-// --- Main ---
+// --- Agent loop for a single task ---
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-
-    if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
-        eprintln!("Usage: mini-agent [--model MODEL] [--url URL] \"task description\"");
-        eprintln!("\nEnvironment:");
-        eprintln!("  OLLAMA_MODEL  Model name (default: qwen2.5-coder:1.5b)");
-        eprintln!("  OLLAMA_URL    Ollama URL (default: http://localhost:11434)");
-        eprintln!("\nExample:");
-        eprintln!("  mini-agent \"read main.rs and add error handling\"");
-        eprintln!("  OLLAMA_MODEL=deepseek-coder:1.3b mini-agent \"fix the bug\"");
-        std::process::exit(0);
-    }
-
-    // Parse args: optional --model MODEL --url URL, rest is task
-    let mut model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into());
-    let mut url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
-    let mut task_parts = Vec::new();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--model" if i + 1 < args.len() => {
-                model = args[i + 1].clone();
-                i += 2;
-            }
-            "--url" if i + 1 < args.len() => {
-                url = args[i + 1].clone();
-                i += 2;
-            }
-            _ => {
-                task_parts.push(args[i].clone());
-                i += 1;
-            }
-        }
-    }
-    let task = task_parts.join(" ");
-
-    if task.is_empty() {
-        eprintln!("Error: no task provided");
-        std::process::exit(1);
-    }
-
-    eprintln!("[agent] model={} url={}", model, url);
-    eprintln!("[agent] task: {}\n", task);
-
+fn run_task(task: &str, model: &str, url: &str) {
     let mut messages = vec![
         Message {
             role: "system".into(),
@@ -256,14 +213,14 @@ fn main() {
         },
         Message {
             role: "user".into(),
-            content: task,
+            content: task.to_string(),
         },
     ];
 
     for turn in 0..MAX_TURNS {
         trim_context(&mut messages);
 
-        let response = match call_ollama(&url, &model, &messages) {
+        let response = match call_ollama(url, model, &messages) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[agent] error: {}", e);
@@ -294,15 +251,82 @@ fn main() {
                 });
             }
             None => {
-                // No tool call — this is the final answer
                 eprintln!("[turn {}/{}] done\n", turn + 1, MAX_TURNS);
                 println!("{}", response);
-                break;
+                return;
             }
         }
 
         if turn == MAX_TURNS - 1 {
             eprintln!("[agent] max turns reached");
         }
+    }
+}
+
+// --- Main ---
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    // Parse flags: --model, --url, --help
+    let mut model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into());
+    let mut url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
+    let mut task_parts = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                eprintln!("Usage: mini-agent [--model MODEL] [--url URL] [task]");
+                eprintln!("  No task = interactive mode (REPL)");
+                eprintln!("  With task = single run");
+                eprintln!("\nEnv: OLLAMA_MODEL, OLLAMA_URL");
+                std::process::exit(0);
+            }
+            "--model" if i + 1 < args.len() => {
+                model = args[i + 1].clone();
+                i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                url = args[i + 1].clone();
+                i += 2;
+            }
+            _ => {
+                task_parts.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    eprintln!("[agent] model={} url={}", model, url);
+
+    let task = task_parts.join(" ");
+    if !task.is_empty() {
+        // Single-shot mode
+        eprintln!("[agent] task: {}\n", task);
+        run_task(&task, &model, &url);
+        return;
+    }
+
+    // Interactive REPL mode
+    eprintln!("[agent] interactive mode — type a task, or 'q' to quit\n");
+    loop {
+        eprint!("> ");
+        io::stderr().flush().unwrap();
+
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).unwrap() == 0 {
+            break; // EOF
+        }
+        let input = input.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "q" || input == "quit" || input == "exit" {
+            break;
+        }
+
+        eprintln!();
+        run_task(input, &model, &url);
+        eprintln!();
     }
 }
