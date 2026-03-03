@@ -13,16 +13,20 @@ cargo build --release
 ## Použitie
 
 ```bash
-# Základné použitie
+# Základné použitie (single-shot)
 mini-agent "prečítaj main.rs a pridaj komentáre"
+
+# Interaktívny REPL mód (bez argumentu)
+mini-agent
 
 # Iný model
 mini-agent --model deepseek-coder:1.3b "oprav bug v parser.rs"
 
+# Iný Ollama server
+mini-agent --url http://192.168.1.10:11434 "task"
+
 # Alebo cez env premenné
 OLLAMA_MODEL=qwen2.5:0.5b mini-agent "vytvor hello world v pythone"
-
-# Iný Ollama server
 OLLAMA_URL=http://192.168.1.10:11434 mini-agent "task"
 ```
 
@@ -47,8 +51,8 @@ OLLAMA_URL=http://192.168.1.10:11434 mini-agent "task"
 
 - System prompt: ~70 tokenov
 - Tool výsledky: max 3000 znakov (orezané)
-- Konverzácia: max ~6000 tokenov, staršie kroky sa automaticky zahadzujú
-- Výsledok: zmestí sa do 8k kontextového okna
+- Konverzácia: max ~24000 znakov (~6000 tokenov), staršie kroky sa automaticky zahadzujú
+- Max 20 kôl na úlohu
 
 ## Predvolený model
 

@@ -157,6 +157,22 @@ fn grep_recursive(dir: &str, pattern: &str, out: &mut String) {
 
 // --- Ollama API ---
 
+fn list_models(url: &str) -> Result<Vec<String>, String> {
+    let resp = ureq::get(&format!("{}/api/tags", url))
+        .call()
+        .map_err(|e| format!("Ollama error: {}", e))?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("JSON parse error: {}", e))?;
+    let models = json["models"]
+        .as_array()
+        .ok_or("No models found")?
+        .iter()
+        .filter_map(|m| m["name"].as_str().map(|s| s.to_string()))
+        .collect();
+    Ok(models)
+}
+
 fn call_ollama(url: &str, model: &str, messages: &[Message]) -> Result<String, String> {
     let body = serde_json::json!({
         "model": model,
@@ -308,7 +324,9 @@ fn main() {
     }
 
     // Interactive REPL mode
-    eprintln!("[agent] interactive mode — type a task, or 'q' to quit\n");
+    eprintln!("[agent] interactive mode");
+    eprintln!("  Kontext sa maže po každej úlohe.");
+    eprintln!("  /model — zmeniť model  |  /quit — ukončiť\n");
     loop {
         eprint!("> ");
         io::stderr().flush().unwrap();
@@ -321,8 +339,37 @@ fn main() {
         if input.is_empty() {
             continue;
         }
-        if input == "q" || input == "quit" || input == "exit" {
+        if input == "/quit" {
             break;
+        }
+        if input == "/model" {
+            match list_models(&url) {
+                Ok(models) => {
+                    eprintln!("\nDostupné modely:");
+                    for (i, m) in models.iter().enumerate() {
+                        let marker = if *m == model { " <-" } else { "" };
+                        eprintln!("  {}. {}{}", i + 1, m, marker);
+                    }
+                    eprint!("\nVyber číslo: ");
+                    io::stderr().flush().unwrap();
+                    let mut choice = String::new();
+                    if io::stdin().read_line(&mut choice).unwrap() == 0 {
+                        break;
+                    }
+                    if let Ok(n) = choice.trim().parse::<usize>() {
+                        if n >= 1 && n <= models.len() {
+                            model = models[n - 1].clone();
+                            eprintln!("[agent] model={}\n", model);
+                        } else {
+                            eprintln!("Neplatná voľba.\n");
+                        }
+                    } else {
+                        eprintln!("Zrušené.\n");
+                    }
+                }
+                Err(e) => eprintln!("Chyba: {}\n", e),
+            }
+            continue;
         }
 
         eprintln!();
